@@ -1,77 +1,84 @@
 #!/usr/bin/env bash
-# Dev Bar statusline for Claude Code
-# Style: ◆ Model │ ctx: NN% ▰▰▰▱▱ (Nk/Nk) │ branch │ NNm │ +N -N │ ↑Nk ↓Nk
-
+# Claude Code status line. Requires Bash 3.2+, jq and (optionally) git.
 set -euo pipefail
 
-INPUT=$(cat)
-
-# Autocompact buffer size (tokens). Adjust if Claude Code changes this.
+# The buffer is an estimate. For shorter windows show the full capacity.
 AUTOCOMPACT_BUFFER=33000
 
-# --- Parse fields with jq ---
-MODEL=$(echo "$INPUT" | jq -r '.model.display_name // "..."')
-RAW_PCT=$(echo "$INPUT" | jq -r '.context_window.used_percentage // 0' | awk '{printf "%d", $1}')
-CTX_MAX=$(echo "$INPUT" | jq -r '.context_window.context_window_size // 200000')
-CTX_USED=$(awk -v pct="$RAW_PCT" -v max="$CTX_MAX" 'BEGIN {printf "%d", (pct * max) / 100}')
-DURATION_MS=$(echo "$INPUT" | jq -r '.cost.total_duration_ms // 0')
-LINES_ADDED=$(echo "$INPUT" | jq -r '.cost.total_lines_added // 0')
-LINES_REMOVED=$(echo "$INPUT" | jq -r '.cost.total_lines_removed // 0')
-INPUT_TOKENS=$(echo "$INPUT" | jq -r '.context_window.total_input_tokens // 0')
-OUTPUT_TOKENS=$(echo "$INPUT" | jq -r '.context_window.total_output_tokens // 0')
+# Read stdin once. One field per line avoids shell evaluation of model names
+# and paths, and works on macOS's Bash 3.2 without mapfile.
+fields=$(jq -er --argjson buffer "$AUTOCOMPACT_BUFFER" '
+  def whole($fallback):
+    (tonumber? // $fallback) | if . < 0 or . > 9007199254740991 then $fallback else floor end;
+  def single_line: tostring | gsub("[[:cntrl:]]"; " ");
+  (.context_window // {}) as $ctx |
+  ($ctx.context_window_size | whole(200000)) as $max |
+  (if $max > $buffer then $max - $buffer elif $max > 0 then $max else 200000 - $buffer end) as $usable |
+  ($ctx.used_percentage | whole(0) | [., 100] | min) as $pct |
+  (if $max == 0 then 200000 else $max end) as $size |
+  ($pct * $size / 100 | floor) as $used |
+  (.model.display_name // "..." | single_line),
+  ($used * 100 / $usable | floor),
+  $used, $usable,
+  (.cost.total_duration_ms | whole(0)),
+  (.cost.total_lines_added | whole(0)),
+  (.cost.total_lines_removed | whole(0)),
+  ($ctx.total_input_tokens | whole(0)),
+  ($ctx.total_output_tokens | whole(0)),
+  (.workspace.current_dir // .cwd // "." | single_line)
+')
+{
+  IFS= read -r MODEL
+  IFS= read -r CTX_PCT
+  IFS= read -r CTX_USED
+  IFS= read -r CTX_USABLE
+  IFS= read -r DURATION_MS
+  IFS= read -r LINES_ADDED
+  IFS= read -r LINES_REMOVED
+  IFS= read -r INPUT_TOKENS
+  IFS= read -r OUTPUT_TOKENS
+  IFS= read -r WORK_DIR || WORK_DIR=.
+} <<< "${fields//$'\r'/}"
 
-# Usable space = total - autocompact buffer
-CTX_USABLE=$((CTX_MAX - AUTOCOMPACT_BUFFER))
-# Percentage relative to usable space (can exceed 100%)
-CTX_PCT=$(awk -v used="$CTX_USED" -v usable="$CTX_USABLE" 'BEGIN {printf "%d", (used * 100) / usable}')
+# Read HEAD directly, including on an unborn branch. Never reuse a branch
+# cached by another repository or session. Detached checkouts have no name.
+BRANCH=$(git -C "${WORK_DIR:-.}" branch --show-current 2>/dev/null || printf '?')
+BRANCH=${BRANCH:-HEAD}
 
-# --- Git branch (cached for performance) ---
-GIT_CACHE="/tmp/claude-statusline-git-cache"
-GIT_CACHE_TTL=5  # seconds
-BRANCH="?"
-if [ -f "$GIT_CACHE" ]; then
-  CACHE_AGE=$(( $(date +%s) - $(stat -f%m "$GIT_CACHE" 2>/dev/null || echo 0) ))
-  if [ "$CACHE_AGE" -lt "$GIT_CACHE_TTL" ]; then
-    BRANCH=$(cat "$GIT_CACHE")
-  fi
+seconds=$((DURATION_MS / 1000))
+if (( seconds >= 3600 )); then
+  DURATION_FMT="$((seconds / 3600))h$((seconds / 60 % 60))m"
+elif (( seconds >= 60 )); then
+  DURATION_FMT="$((seconds / 60))m"
+else
+  DURATION_FMT="${seconds}s"
 fi
-if [ "$BRANCH" = "?" ]; then
-  BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")
-  echo "$BRANCH" > "$GIT_CACHE" 2>/dev/null || true
-fi
 
-# --- Session duration ---
-format_duration() {
-  local ms=$1
-  local total_sec=$((ms / 1000))
-  local hours=$((total_sec / 3600))
-  local mins=$(( (total_sec % 3600) / 60 ))
-  if [ "$hours" -gt 0 ]; then
-    printf "%dh%dm" "$hours" "$mins"
-  elif [ "$mins" -gt 0 ]; then
-    printf "%dm" "$mins"
-  else
-    printf "%ds" "$total_sec"
-  fi
-}
-DURATION_FMT=$(format_duration "$DURATION_MS")
-
-# --- Format token counts as human-readable ---
+# printf -v assigns without spawning subprocesses. Round half to even, as
+# printf "%.0f" does, and always use a period for the millions separator.
 format_tokens() {
-  local tokens=$1
-  if [ "$tokens" -ge 1000000 ]; then
-    echo "$(awk -v t="$tokens" 'BEGIN {printf "%.1f", t/1000000}')M"
-  elif [ "$tokens" -ge 1000 ]; then
-    echo "$(awk -v t="$tokens" 'BEGIN {printf "%.0f", t/1000}')k"
+  local out=$1 count=$2 divisor value rest
+  if (( count < 1000 )); then
+    printf -v "$out" '%s' "$count"
+    return
+  fi
+  if (( count >= 1000000 )); then divisor=100000; else divisor=1000; fi
+  value=$((count / divisor))
+  rest=$((count % divisor))
+  if (( rest * 2 > divisor || (rest * 2 == divisor && value % 2) )); then
+    value=$((value + 1))
+  fi
+  if (( divisor == 1000 )); then
+    printf -v "$out" '%dk' "$value"
   else
-    echo "$tokens"
+    printf -v "$out" '%d.%dM' "$((value / 10))" "$((value % 10))"
   fi
 }
 
-CTX_USED_FMT=$(format_tokens "$CTX_USED")
-CTX_USABLE_FMT=$(format_tokens "$CTX_USABLE")
-IN_FMT=$(format_tokens "$INPUT_TOKENS")
-OUT_FMT=$(format_tokens "$OUTPUT_TOKENS")
+format_tokens CTX_USED_FMT "$CTX_USED"
+format_tokens CTX_USABLE_FMT "$CTX_USABLE"
+format_tokens IN_FMT "$INPUT_TOKENS"
+format_tokens OUT_FMT "$OUTPUT_TOKENS"
 
 # --- Colors ---
 RESET='\033[0m'
@@ -83,7 +90,6 @@ RED='\033[31m'
 CYAN='\033[36m'
 MAGENTA='\033[35m'
 WHITE='\033[37m'
-BLUE='\033[34m'
 
 # Context color based on usage of usable space
 if [ "$CTX_PCT" -ge 80 ]; then
