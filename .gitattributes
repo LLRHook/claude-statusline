@@ -1,0 +1,4 @@
+*.sh text eol=lf
+*.tsv text eol=lf
+*.go text eol=lf
+*.mod text eol=lf

@@ -1,40 +1,60 @@
-# Claude Code Custom Status Line
+# Claude Code status line
 
-A custom status line script for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) that displays real-time session metrics in a compact, color-coded bar at the bottom of the terminal.
+See the session's model, context usage, speed, reasoning effort and rate limits alongside local Git and editing activity. The Bash script reads a single JSON object on stdin. A separate optional executable prints the narrow layout on machines where starting Bash and jq is expensive.
 
-## Preview
+## Pick a layout
 
+```text
+◆ Claude Opus 5.6 Standard high │ ctx: 76% ▰▰▰▰▰▰▰▱▱▱ 5h:62% 7d:39% │ harbor │ 1m │ +8 -6 │ ↑120k ↓1k
 ```
-◆ Claude Opus 4.6 │ ctx: 34% ▰▰▰▱▱▱▱▱▱▱ (68k/167k) │ main │ 12m │ +42 -7 │ ↑285k ↓18k
+
+The script uses a fresh branch name on each run. `HEAD` means a detached checkout. `?` means no branch information. The final counters show input and output from the latest context. Input includes cache reads and writes. Duration accumulates active session time across resumes.
+
+| Command | What appears |
+|---|---|
+| `bash statusline.sh` | Full line with model, bar, branch, elapsed time and activity |
+| `STATUSLINE_COMPACT=1 bash statusline.sh` | Context, mode, limits, session cost when known, duration, changes, counters and branch |
+| `STATUSLINE_WIDTH=64 bash statusline.sh` | At most 64 ASCII columns, no Git lookup |
+| `NO_COLOR=1 STATUSLINE_WIDTH=24 bash statusline.sh` | Narrow plain-text display for split panes |
+
+```text
+ctx:76%! Standard high 5h:62% 7d:39% $1.32 1m in:120k out:1k
+ctx:76%! Standard high
 ```
 
-## Sections
+Set `STATUSLINE_WIDTH` to an integer from 24 to 240. It takes precedence over compact mode. This layout drops optional fields as space runs out. Standard may shorten to Std. The other layouts allow Unicode names and have no fixed width. Compact mode replaces branch names longer than 12 characters with `...`.
 
-The status line is divided into six sections separated by dim `│` delimiters:
+Set `NO_COLOR` to any nonempty value, including `0`, to disable ANSI styling. An empty or unset value keeps the colors. Both narrow layouts mark context at 50% with `!` and at 80% with `!!`. The long layout uses green, yellow and red.
 
-| Section | Example | Description |
-|---|---|---|
-| **Model** | `◆ Claude Opus 4.6` | The active model's display name, prefixed with a cyan diamond. |
-| **Context usage** | `ctx: 34% ▰▰▰▱▱▱▱▱▱▱ (68k/167k)` | Percentage of *usable* context consumed, with a 10-segment progress bar and raw token counts. "Usable" = total window minus a 33k autocompact buffer. Color shifts green → yellow (≥50%) → red (≥80%). |
-| **Git branch** | `main` | Current branch name (cached for 5s to avoid repeated `git` calls). |
-| **Session duration** | `12m` | Wall-clock time since the session started, formatted as `Ns`, `Nm`, or `NhNm`. |
-| **Lines changed** | `+42 -7` | Cumulative lines added (green) and removed (red) during the session. |
-| **Token throughput** | `↑285k ↓18k` | Total input (↑) and output (↓) tokens for the session, formatted as `k` or `M`. |
+## Read the session
 
-## Installation
+- **Standard** means Claude Code sent `fast_mode: false`. **Fast!** means it sent `true`. If the field is absent the line makes no speed claim. The effort label uses `effort.level` when available. The script does not read preferences, change the model or turn on a paid service.
+- **5h**, **7d** and **cap** are percentages already used, taken from the corresponding `rate_limits` fields. Each is optional. The context bar is separate.
+- **Cost** uses Claude Code's reported estimate. It may differ from the actual bill. Missing cost stays blank, zero is `$0.00` and a positive amount below one cent appears as `<$0.01`. The [status line field reference](https://code.claude.com/docs/en/statusline) describes availability and pricing semantics.
+- **Context** normally displays the percentage Claude Code reports. An unavailable percentage is `?` in reported mode. The absolute token counts have their own meaning and are not reconstructed from that percentage.
 
-### 1. Copy the script
+### Choose the context calculation
+
+[Claude Code changed the percentage basis in 2.1.336](https://code.claude.com/docs/en/statusline#context-window-fields). Applying a second fixed reserve can trigger false warnings. For example, a current session reporting 76% of its auto-compact window used to display 91% with a 200k model.
+
+| `STATUSLINE_CONTEXT` | Rule |
+|---|---|
+| `auto` (default) | Use reported mode from version 2.1.336. Below that version keep the previous estimate. Without a version, speed, effort or rate-limit fields select reported mode. |
+| `reported` | Use `context_window.used_percentage`, with `remaining_percentage` as a fallback. No extra reserve is subtracted. |
+| `full` | Calculate input tokens as a percentage of `context_window_size`. Unknown counts or sizes show `?`. |
+| `legacy` | Estimate usable capacity by subtracting 33,000 from the model window, defaulting to a 200,000-token model. Windows of 33,000 or less use the full size. This estimate can exceed 100%. |
+
+## Install
+
+From a checked-out copy, review the script and place it in your preferred location. The shell variant requires Bash 3.2+ and jq. Git is optional. If replacing an existing file, keep your current version until you have tried the new one.
 
 ```bash
 mkdir -p ~/.claude
-curl -o ~/.claude/statusline.sh \
-  https://raw.githubusercontent.com/LLRHook/claude-statusline/main/statusline.sh
+cp -i statusline.sh ~/.claude/statusline.sh
 chmod +x ~/.claude/statusline.sh
 ```
 
-### 2. Enable it in Claude Code settings
-
-Add the following to `~/.claude/settings.json`:
+Merge the `statusLine` entry into the settings file you use for Claude Code. Preserve other keys.
 
 ```json
 {
@@ -46,39 +66,26 @@ Add the following to `~/.claude/settings.json`:
 }
 ```
 
-### 3. Requirements
+On Windows use your Git Bash path or the optional executable below. See [Claude Code configuration](https://code.claude.com/docs/en/statusline) for shell-specific quoting.
 
-- **`jq`** — used to parse the JSON payload Claude Code pipes to the script.
-- **`git`** — for branch detection (gracefully falls back to `?` if not in a repo).
-- A terminal that supports ANSI escape codes (virtually all modern terminals).
+### Optional native narrow layout
 
-## Why "usable" context instead of raw percentage?
+Build this with Go 1.26+ and its standard library. The resulting executable needs no Go installation, Git, jq, access to the working tree or extra files. It supports `STATUSLINE_WIDTH` (default 64), `STATUSLINE_CONTEXT` and `NO_COLOR`. It always prints the width-limited layout.
 
-Claude Code reports a 200k token context window, but it doesn't actually let you use all 200k. Internally, it reserves ~33k tokens as a buffer for autocompaction — when the context gets too full, Claude Code automatically summarizes older messages to free up space. This compaction is triggered *before* you hit the true 200k ceiling, so the last ~33k tokens are never available to your conversation.
-
-If you displayed percentage against the full 200k, you'd see the context get "compacted" at around 83% and never understand why it didn't reach 100%. This script instead calculates usage against the *usable* space (200k − 33k = ~167k), so 100% actually means "compaction is about to happen." The color thresholds (green → yellow at 50%, red at 80%) are calibrated against this usable space to give you a meaningful heads-up.
-
-## Customization
-
-- **Autocompact buffer**: Change `AUTOCOMPACT_BUFFER` at the top of the script if Claude Code adjusts its internal buffer size.
-- **Git cache TTL**: Change `GIT_CACHE_TTL` (default 5 seconds) to control how often the branch name refreshes.
-- **Progress bar width**: The bar uses 10 segments by default. Change the divisor in `FILLED=$((CTX_PCT / 10))` and `EMPTY` calculation to adjust.
-- **Colors**: All ANSI codes are defined as variables near the top of the script — swap them to match your terminal theme.
-
-## Input format
-
-Claude Code pipes a JSON object to the status line command via stdin. The script reads these fields:
-
+```powershell
+Set-Location focus
+go test ./...
+go build -trimpath -o focus.exe .
+'{"version":"2.1.336","fast_mode":false,"effort":{"level":"high"}}' | .\focus.exe
 ```
-.model.display_name
-.context_window.used_percentage
-.context_window.context_window_size
-.context_window.total_input_tokens
-.context_window.total_output_tokens
-.cost.total_duration_ms
-.cost.total_lines_added
-.cost.total_lines_removed
-```
+
+Set the status line command to the executable path, for example `C:/Tools/ClaudeStatus/focus.exe` if you placed it there. Startup time depends on the host shell. Build the same directory with `go build -o focus .` on Unix.
+
+## Performance and offline checks
+
+Bash uses one jq process. In a regular checkout root it reads a symbolic branch from [Git's HEAD file](https://git-scm.com/docs/gitrepository-layout). Linked worktrees, nested directories, unusual layouts and detached states go through `git branch --show-current`. The working directory comes from `workspace.current_dir`, then `cwd`, then the process directory. There is no branch cache or transcript access.
+
+Run `bash test.sh` from a checkout. It creates a temporary home and synthetic repositories and exercises the layouts, version boundary, missing fields, cost rounding, colors, Git fallbacks and invalid input. Run `go test ./...` inside `focus/` for the standalone renderer. Both suites consume `focus/testdata/width.tsv`. Empty input, multiple objects, malformed JSON and explicit errors exit with a diagnostic without printing a status line.
 
 ## License
 
