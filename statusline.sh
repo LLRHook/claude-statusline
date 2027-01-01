@@ -7,10 +7,21 @@ AUTOCOMPACT_BUFFER=33000
 
 # Read stdin once. One field per line avoids shell evaluation of model names
 # and paths, and works on macOS's Bash 3.2 without mapfile.
-fields=$(jq -er --argjson buffer "$AUTOCOMPACT_BUFFER" '
+if ! fields=$(jq -esr --argjson buffer "$AUTOCOMPACT_BUFFER" '
   def whole($fallback):
     (tonumber? // $fallback) | if . < 0 or . > 9007199254740991 then $fallback else floor end;
   def single_line: tostring | gsub("[[:cntrl:]]"; " ");
+  # Keep missing cost distinct from a free session and nonzero sub-cent usage.
+  def dollars:
+    if type != "number" or . < 0 or . > 90071992547409 then ""
+    elif . > 0 and . < 0.01 then "<$0.01"
+    # Compare in dollars so 1.005 rounds up even when scaling gives 100.499...
+    else (. * 100 | floor) as $base |
+      (if . >= ($base + 0.5) / 100 then $base + 1 else $base end) as $cents |
+      "$\($cents / 100 | floor).\("0" + ($cents % 100 | tostring) | .[-2:])"
+    end;
+  if length != 1 or (.[0] | type) != "object" then error("expected one object") else .[0] end |
+  if .error then error("error payload") else . end |
   (.context_window // {}) as $ctx |
   ($ctx.context_window_size | whole(200000)) as $max |
   (if $max > $buffer then $max - $buffer elif $max > 0 then $max else 200000 - $buffer end) as $usable |
@@ -23,10 +34,14 @@ fields=$(jq -er --argjson buffer "$AUTOCOMPACT_BUFFER" '
   (.cost.total_duration_ms | whole(0)),
   (.cost.total_lines_added | whole(0)),
   (.cost.total_lines_removed | whole(0)),
+  (.cost.total_cost_usd | dollars),
   ($ctx.total_input_tokens | whole(0)),
   ($ctx.total_output_tokens | whole(0)),
   (.workspace.current_dir // .cwd // "." | single_line)
-')
+'); then
+  printf 'statusline: could not read session data\n' >&2
+  exit 1
+fi
 {
   IFS= read -r MODEL
   IFS= read -r CTX_PCT
@@ -35,6 +50,7 @@ fields=$(jq -er --argjson buffer "$AUTOCOMPACT_BUFFER" '
   IFS= read -r DURATION_MS
   IFS= read -r LINES_ADDED
   IFS= read -r LINES_REMOVED
+  IFS= read -r COST
   IFS= read -r INPUT_TOKENS
   IFS= read -r OUTPUT_TOKENS
   IFS= read -r WORK_DIR || WORK_DIR=.
@@ -75,8 +91,6 @@ format_tokens() {
   fi
 }
 
-format_tokens CTX_USED_FMT "$CTX_USED"
-format_tokens CTX_USABLE_FMT "$CTX_USABLE"
 format_tokens IN_FMT "$INPUT_TOKENS"
 format_tokens OUT_FMT "$OUTPUT_TOKENS"
 
@@ -90,17 +104,36 @@ RED='\033[31m'
 CYAN='\033[36m'
 MAGENTA='\033[35m'
 WHITE='\033[37m'
+if [[ -n ${NO_COLOR:-} ]]; then
+  RESET= DIM= BOLD= GREEN= YELLOW= RED= CYAN= MAGENTA= WHITE=
+fi
 
 # Context color based on usage of usable space
 if [ "$CTX_PCT" -ge 80 ]; then
   CTX_COLOR="$RED"
+  WARNING='!!'
 elif [ "$CTX_PCT" -ge 50 ]; then
   CTX_COLOR="$YELLOW"
+  WARNING='!'
 else
   CTX_COLOR="$GREEN"
+  WARNING=''
+fi
+
+# Put critical numbers first. Long branch names must not push them off screen.
+if [[ ${STATUSLINE_COMPACT:-} == 1 ]]; then
+  printf "${CTX_COLOR}ctx: %d%%%s${RESET}" "$CTX_PCT" "$WARNING"
+  if [[ -n $COST ]]; then printf ' %s' "$COST"; fi
+  printf " ${DIM}%s${RESET} ${GREEN}+%s${RESET} ${RED}-%s${RESET}" "$DURATION_FMT" "$LINES_ADDED" "$LINES_REMOVED"
+  printf " ${DIM}in:%s out:%s${RESET}" "$IN_FMT" "$OUT_FMT"
+  if (( ${#BRANCH} > 12 )); then BRANCH='...'; fi
+  printf " ${MAGENTA}git:%s${RESET}\n" "$BRANCH"
+  exit 0
 fi
 
 # Build progress bar (10 segments, capped at 10 filled)
+format_tokens CTX_USED_FMT "$CTX_USED"
+format_tokens CTX_USABLE_FMT "$CTX_USABLE"
 FILLED=$((CTX_PCT / 10))
 if [ "$FILLED" -gt 10 ]; then FILLED=10; fi
 EMPTY=$((10 - FILLED))

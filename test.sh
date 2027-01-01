@@ -1,14 +1,36 @@
 #!/usr/bin/env bash
 # Local fixtures only. No network, real repositories or credentials.
 set -euo pipefail
+unset CDPATH NO_COLOR STATUSLINE_COMPACT
 script="$(cd "$(dirname "$0")" && pwd)/statusline.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 
+# Ignore caller Git overrides, profiles, templates and any parent checkout.
+for name in "${!GIT_@}"; do unset "$name"; done
+export HOME="$PWD" XDG_CONFIG_HOME="$PWD/config" GIT_CEILING_DIRECTORIES="${PWD%/*}"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR="$PWD/templates"
+mkdir templates bin
+REAL_JQ=$(command -v jq)
+export REAL_JQ
+cat >bin/jq <<'EOF'
+#!/usr/bin/env bash
+printf x >>"$HOME/jq.calls"
+exec "$REAL_JQ" "$@"
+EOF
+chmod +x bin/jq
+export PATH="$PWD/bin:$PATH"
+
+render() {
+  : > "$HOME/jq.calls"
+  bash "$script" <<< "$1" || return 1
+  [[ $(<"$HOME/jq.calls") == x ]] || { echo 'Expected exactly one jq call' >&2; exit 1; }
+}
+
 check() {
   local output expected
-  output=$(bash "$script" <<< "$1" | sed $'s/\033\\[[0-9;]*m//g')
+  output=$(render "$1" | sed $'s/\033\\[[0-9;]*m//g')
   shift
   for expected in "$@"; do
     [[ $output == *"$expected"* ]] || {
@@ -38,8 +60,45 @@ check '{"cwd":"two"}' '│ bravo │'
 git -C two symbolic-ref HEAD refs/heads/charlie
 check '{"cwd":"two"}' '│ charlie │'
 check '{"workspace":{"current_dir":"one repo"},"cwd":"two"}' '│ alpha │'
-if bash "$script" 2>/dev/null <<< '{' ; then
-  echo 'Invalid JSON must not produce a plausible status bar' >&2
-  exit 1
-fi
+
+expect_line() {
+  local output
+  output=$(render "$1")
+  [[ $output == "$2" ]] || { printf 'Expected [%s], got [%s]\n' "$2" "$output" >&2; exit 1; }
+}
+
+sample='{"model":{"display_name":"Claude X"},"cwd":"two","context_window":{"used_percentage":34.7,"total_input_tokens":285381,"total_output_tokens":18213},"cost":{"total_duration_ms":737278,"total_cost_usd":1.234,"total_lines_added":42,"total_lines_removed":7}}'
+full=$(render "$sample")
+[[ $full == *$'\033[32mctx: 40%'* ]]
+NO_COLOR='' expect_line "$sample" "$full"
+STATUSLINE_COMPACT=0 expect_line "$sample" "$full"
+export NO_COLOR=0
+expect_line "$sample" '◆ Claude X │ ctx: 40% ▰▰▰▰▱▱▱▱▱▱ (68k/167k) │ charlie │ 12m │ +42 -7 │ ↑285k ↓18k'
+expect_line '{"model":{"display_name":"A\u001b[31mB"}}' '◆ A [31mB │ ctx: 0% ▱▱▱▱▱▱▱▱▱▱ (0/167k) │ ? │ 0s │ +0 -0 │ ↑0 ↓0'
+
+export STATUSLINE_COMPACT=1
+expect_line "$sample" 'ctx: 40% $1.23 12m +42 -7 in:285k out:18k git:charlie'
+expect_line '{}' 'ctx: 0% 0s +0 -0 in:0 out:0 git:?'
+expect_line '{"cost":{"total_cost_usd":1.005}}' 'ctx: 0% $1.01 0s +0 -0 in:0 out:0 git:?'
+expect_line '{"cost":{"total_cost_usd":null}}' 'ctx: 0% 0s +0 -0 in:0 out:0 git:?'
+expect_line '{"cost":{"total_cost_usd":0},"context_window":{"context_window_size":10000,"used_percentage":50}}' \
+  'ctx: 50%! $0.00 0s +0 -0 in:0 out:0 git:?'
+expect_line '{"cost":{"total_cost_usd":0.004},"context_window":{"used_percentage":100}}' \
+  'ctx: 119%!! <$0.01 0s +0 -0 in:0 out:0 git:?'
+git -C two symbolic-ref HEAD refs/heads/a-very-long-fictional-branch
+high='{"cwd":"two","model":{"display_name":"A long name that would overflow a small pane"},"cost":{"total_cost_usd":2.999,"total_duration_ms":3720000},"context_window":{"context_window_size":33000,"used_percentage":80,"total_input_tokens":1250000}}'
+expect_line "$high" 'ctx: 80%!! $3.00 1h2m +0 -0 in:1.2M out:0 git:...'
+unset NO_COLOR
+colored=$(render "$high")
+[[ $colored == $'\033[31mctx: 80%!!\033[0m'* ]]
+
+export NO_COLOR=1
+for STATUSLINE_COMPACT in 0 1; do
+  for invalid in '{' '' 'null' '{} {}' '{"error":"synthetic failure"}'; do
+    if bash "$script" >out 2>err <<< "$invalid" || [[ -s out || ! -s err ]]; then
+      echo 'Invalid input must fail visibly without a status bar' >&2
+      exit 1
+    fi
+  done
+done
 echo 'Status line checks passed'
