@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Local fixtures only. No network, real repositories or credentials.
 set -euo pipefail
-unset CDPATH NO_COLOR STATUSLINE_COMPACT
+unset CDPATH NO_COLOR STATUSLINE_COMPACT STATUSLINE_CONTEXT STATUSLINE_WIDTH
 script="$(cd "$(dirname "$0")" && pwd)/statusline.sh"
-tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
+base=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+tmp=$(mktemp -d "$base/statusline-check.XXXXXXXX")
+[[ $tmp == "$base"/statusline-check.???????? && -d $tmp && ! -L $tmp ]]
+trap 'cd "$base" && rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 
 # Ignore caller Git overrides, profiles, templates and any parent checkout.
@@ -101,4 +103,49 @@ for STATUSLINE_COMPACT in 0 1; do
     fi
   done
 done
+
+unset STATUSLINE_COMPACT
+# Both renderers consume the same expected output. Each test above and
+# below still checks that only one jq invocation is made by the script.
+while IFS=$'\t' read -r width context expected json; do
+  STATUSLINE_WIDTH=$width STATUSLINE_CONTEXT=$context expect_line "$json" "$expected"
+done < "${script%/*}/focus/testdata/width.tsv"
+
+current='{"version":"2.1.336","model":{"display_name":"Claude"},"fast_mode":false,"effort":{"level":"high"},"context_window":{"used_percentage":76,"context_window_size":200000,"total_input_tokens":120120},"rate_limits":{"five_hour":{"used_percentage":96}}}'
+check "$current" 'Claude Standard high' 'ctx: 76% ▰▰▰▰▰▰▰▱▱▱ 5h:96%' '↑120k'
+STATUSLINE_CONTEXT=full check "$current" 'ctx: 60% ▰▰▰▰▰▰▱▱▱▱ (120k/200k)'
+STATUSLINE_COMPACT=1 check "$current" 'ctx: 76%! Standard high 5h:96%'
+check '{"version":"2.1.400","context_window":{"used_percentage":null}}' 'ctx: ? │'
+check '{"version":"3.0.0","fast_mode":true,"effort":{"level":"max"}}' 'Fast! max'
+for invalid in 0 23 024 241 -20 500 '1+23'; do
+  if STATUSLINE_WIDTH=$invalid bash "$script" >out 2>err <<< "$current" || [[ -s out || ! -s err ]]; then
+    echo "Invalid width accepted" >&2; exit 1
+  fi
+done
+if STATUSLINE_CONTEXT=nonsense bash "$script" >out 2>err <<< "$current" || [[ -s out || ! -s err ]]; then
+  echo 'Invalid context mode accepted' >&2; exit 1
+fi
+
+# Exercise the direct lookup and fallbacks in a real, isolated Git directory.
+REAL_GIT=$(command -v git)
+export REAL_GIT
+cat >bin/git <<'EOF'
+#!/usr/bin/env bash
+printf x >>"$HOME/git.calls"
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x bin/git
+hash -r
+mkdir two/subdir linked
+printf 'gitdir: ../two/.git\n' > linked/.git
+: >git.calls
+check '{"cwd":"one repo"}' '│ alpha │'
+check '{"cwd":"two"}' '│ a-very-long-fictional-branch │'
+STATUSLINE_WIDTH=40 check '{"cwd":"two/subdir"}' 'ctx:0%'
+[[ ! -s git.calls ]] || { echo 'Unexpected git call' >&2; exit 1; }
+check '{"cwd":"two/subdir"}' '│ a-very-long-fictional-branch │'
+check '{"cwd":"linked"}' '│ a-very-long-fictional-branch │'
+[[ $(<git.calls) == xx ]] || { echo 'Expected Git delegation' >&2; exit 1; }
+printf '1111111111111111111111111111111111111111\n' >two/.git/HEAD
+check '{"cwd":"two"}' '│ HEAD │'
 echo 'Status line checks passed'
